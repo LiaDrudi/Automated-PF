@@ -1,0 +1,6 @@
+[server]
+# limite di caricamento file in MB (default 200): i mosaici TIFF sono grandi
+maxUploadSize = 2000
+
+[browser]
+gatherUsageStats = false

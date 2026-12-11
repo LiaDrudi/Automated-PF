@@ -1,0 +1,8 @@
+streamlit>=1.30
+numpy
+scipy
+scikit-image
+opencv-python
+tifffile
+pillow
+pandas

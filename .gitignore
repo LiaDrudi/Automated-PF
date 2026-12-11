@@ -1,0 +1,14 @@
+__pycache__/
+*.pyc
+.venv/
+venv/
+output_streamlit/
+out/
+# immagini e dati dei campioni: non metterli su GitHub
+*.tif
+*.tiff
+*.jpg
+*.jpeg
+*.png
+*.l6v
+*.csv
