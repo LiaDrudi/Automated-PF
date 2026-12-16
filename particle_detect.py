@@ -1,31 +1,31 @@
 #!/usr/bin/env python3
 """
-Rilevamento particelle su immagine ottica (campo scuro/chiaro).
+Particle detection on optical images (dark or bright field).
 
 Pipeline:
-  0. (mosaico) individua le giunzioni tra le tessere e tratta ogni tessera
-     separatamente: sfondo e rumore sono stimati PER TESSERA
-  1. correzione dello sfondo (superficie polinomiale robusta, per canale Lab)
-  2. mappa di contrasto: distanza di colore dallo sfondo locale (dE),
-     espressa in unita' di sigma (z-score) di ogni tessera
-  3. soglia con isteresi sulla mappa z (soglie in sigma: k_low / k_high)
-  4. morfologia (open, close, fill holes, watershed opzionale)
-  5. filtri: bordo, area, circolarita', solidita', contrasto
-  6. export: CSV, maschera, overlay
+  0. (mosaic) finds the seams between tiles and processes every tile
+     separately: background and noise are estimated PER TILE
+  1. background correction (robust polynomial surface, per Lab channel)
+  2. contrast map: colour distance from the local background (dE),
+     expressed in sigma units (z-score) of each tile
+  3. hysteresis threshold on the z map (thresholds in sigma: k_low / k_high)
+  4. morphology (open, close, fill holes, optional watershed)
+  5. filters: edge, area, circularity, solidity, contrast
+  6. export: CSV, mask, overlay
 
-Uso:
-  python particle_detect.py immagine.jpg --um-per-px 0.25
-  python particle_detect.py immagine.jpg --k-low 4 --k-high 6 --min-area-um2 5
-  python particle_detect.py mosaico.tif --tiles 3x3 --um-per-px 0.25   (righe x colonne)
+Usage:
+  python particle_detect.py image.jpg --um-per-px 0.25
+  python particle_detect.py image.jpg --k-low 4 --k-high 6 --min-area-um2 5
+  python particle_detect.py mosaic.tif --tiles 3x3 --um-per-px 0.25   (rows x columns)
 
-Formati supportati: TIFF/TIF (8 e 16 bit, RGB, RGBA, scala di grigi,
-multipagina = prima pagina), JPG/JPEG, PNG.
+Supported formats: TIFF/TIF (8 and 16 bit, RGB, RGBA, grayscale,
+multipage = first page), JPG/JPEG, PNG.
 
-Output (maschera, overlay): salvati con lo STESSO formato dell'input, stesse
-dimensioni in pixel, stessa profondita' di bit (8/16), e dove possibile stessa
-risoluzione (DPI / pixel per cm), profilo colore ICC ed EXIF.
+Output (mask, overlay): saved with the SAME format as the input, same pixel
+dimensions, same bit depth (8/16) and, where possible, the same resolution
+(DPI / pixels per cm), ICC colour profile and EXIF.
 
-Dipendenze: numpy scipy scikit-image opencv-python tifffile pillow
+Dependencies: numpy scipy scikit-image opencv-python tifffile pillow
 """
 import argparse, csv, os, sys, time
 import numpy as np
@@ -37,14 +37,14 @@ from skimage.filters import apply_hysteresis_threshold
 
 class Progress:
     """
-    Barra di avanzamento globale con tempo trascorso e stima del tempo
-    rimanente (ETA). Ogni fase ha un peso; dentro una fase si puo' aggiornare
-    la frazione completata. Nessuna dipendenza esterna.
+    Global progress bar with elapsed time and estimated remaining time (ETA).
+    Every stage has a weight; inside a stage the completed fraction can be
+    updated. No external dependencies.
     """
-    STAGES = [("Caricamento immagine", 3), ("Ricerca giunzioni", 2),
-              ("Elaborazione tessere", 75), ("Soglia", 2),
-              ("Morfologia", 5), ("Etichettatura", 2),
-              ("Misure particelle", 6), ("Salvataggio", 5)]
+    STAGES = [("Loading image", 3), ("Finding seams", 2),
+              ("Processing tiles", 75), ("Threshold", 2),
+              ("Morphology", 5), ("Labeling", 2),
+              ("Measuring particles", 6), ("Saving", 5)]
 
     def __init__(self, enabled=True, width=28):
         self.enabled = enabled
@@ -92,16 +92,16 @@ class Progress:
         self._emit(overall, el, eta, extra, force)
 
     def _emit(self, overall, el, eta, extra, force):
-        """Rendering su terminale (le sottoclassi possono ridefinirlo, es. Streamlit)."""
+        """Terminal rendering (subclasses can override it, e.g. for Streamlit)."""
         filled = int(self.width * overall)
         bar = "#" * filled + "-" * (self.width - filled)
         eta_txt = f"ETA {self._fmt(eta)}" if eta is not None else "ETA --:--"
-        line = (f"[{bar}] {overall * 100:5.1f}%  trascorso {self._fmt(el)}  "
+        line = (f"[{bar}] {overall * 100:5.1f}%  elapsed {self._fmt(el)}  "
                 f"{eta_txt}  | {self.cur or ''} {extra}")
         if self.tty:
             sys.stdout.write("\r" + line[:118].ljust(118))
             sys.stdout.flush()
-        elif force:                       # output rediretto: una riga per fase
+        elif force:                       # redirected output: one line per stage
             print(line)
 
     def close(self):
@@ -112,31 +112,31 @@ class Progress:
     def _finish(self, el):
         bar = "#" * self.width
         if self.tty:
-            sys.stdout.write("\r" + f"[{bar}] 100.0%  completato in {self._fmt(el)}".ljust(118) + "\n")
+            sys.stdout.write("\r" + f"[{bar}] 100.0%  completed in {self._fmt(el)}".ljust(118) + "\n")
         else:
-            print(f"[{bar}] 100.0%  completato in {self._fmt(el)}")
-        print("tempi per fase: " + ", ".join(f"{n} {self._fmt(t)}" for n, t in self.times))
+            print(f"[{bar}] 100.0%  completed in {self._fmt(el)}")
+        print("time per stage: " + ", ".join(f"{n} {self._fmt(t)}" for n, t in self.times))
 
 
 def _normalize(arr):
-    """Porta un array qualsiasi a (H, W, 3) mantenendo il dtype originale."""
+    """Bring any array to (H, W, 3) keeping the original dtype."""
     arr = np.squeeze(arr)
     if arr.ndim == 3 and arr.shape[0] in (1, 3, 4) and arr.shape[2] > 4:
-        arr = np.moveaxis(arr, 0, -1)          # canali-primi -> canali-ultimi
+        arr = np.moveaxis(arr, 0, -1)          # channels-first -> channels-last
     gray = arr.ndim == 2 or (arr.ndim == 3 and arr.shape[2] <= 2)
     if arr.ndim == 2:
         arr = np.stack([arr] * 3, -1)
-    elif arr.shape[2] == 2:                    # grigio + alpha
+    elif arr.shape[2] == 2:                    # gray + alpha
         arr = np.concatenate([arr[..., :1]] * 3, -1)
     elif arr.shape[2] >= 4:
-        arr = arr[..., :3]                     # scarta alpha / canali extra
+        arr = arr[..., :3]                     # drop alpha / extra channels
     if arr.ndim != 3 or arr.shape[2] != 3:
-        raise SystemExit(f"Formato non gestito: shape={arr.shape}")
+        raise SystemExit(f"Unsupported format: shape={arr.shape}")
     return np.ascontiguousarray(arr), gray
 
 
 def _to_uint8(arr):
-    """Conversione LINEARE a 8 bit (nessuno stiramento del contrasto)."""
+    """LINEAR conversion to 8 bit (no contrast stretching)."""
     if arr.dtype == np.uint8:
         return arr
     if arr.dtype == np.uint16:
@@ -145,18 +145,18 @@ def _to_uint8(arr):
         a = arr.astype(np.float64)
         top = 1.0 if a.max() <= 1.0 else a.max()
         return (np.clip(a / top, 0, 1) * 255).round().astype(np.uint8)
-    raise SystemExit(f"dtype non gestito: {arr.dtype}")
+    raise SystemExit(f"Unsupported dtype: {arr.dtype}")
 
 
 def load_image(path, page=0):
     """
-    Legge TIFF/TIF, JPG/JPEG, PNG. Restituisce (rgb8, meta):
-      rgb8 : uint8 (H, W, 3), usato per l'elaborazione
-      meta : formato/estensione, dtype e dimensioni originali, risoluzione
-             (DPI o pixel per cm), profilo ICC, EXIF e l'array originale
-             'orig' (stesso dtype del file) usato per l'overlay, cosi' i
-             pixel fuori dai contorni restano identici all'input.
-    La conversione 16 bit -> 8 bit e' lineare sull'intero range del dtype.
+    Reads TIFF/TIF, JPG/JPEG, PNG. Returns (rgb8, meta):
+      rgb8 : uint8 (H, W, 3), used for processing
+      meta : format/extension, original dtype and size, resolution
+             (DPI or pixels per cm), ICC profile, EXIF and the original array
+             'orig' (same dtype as the file) used for the overlay, so the
+             pixels outside the contours stay identical to the input.
+    The 16 bit -> 8 bit conversion is linear over the whole dtype range.
     """
     ext = os.path.splitext(path)[1]
     meta = dict(path=path, ext=ext, resolution=None, res_unit=None, dpi=None,
@@ -166,8 +166,8 @@ def load_image(path, page=0):
         import tifffile
         with tifffile.TiffFile(path) as tf:
             if len(tf.pages) > 1:
-                print(f"nota: TIFF multipagina ({len(tf.pages)} pagine), "
-                      f"uso la pagina {page}")
+                print(f"note: multipage TIFF ({len(tf.pages)} pages), "
+                      f"using page {page}")
             pg = tf.pages[page]
             arr = pg.asarray()
             xr, yr = pg.tags.get("XResolution"), pg.tags.get("YResolution")
@@ -191,10 +191,10 @@ def load_image(path, page=0):
                 arr = np.array(im.convert("RGB") if im.mode not in ("L",) else im)
             else:
                 arr = None
-        if low == ".png":                      # cv2 gestisce anche i PNG a 16 bit
+        if low == ".png":                      # cv2 also handles 16-bit PNGs
             arr = cv2.imread(path, cv2.IMREAD_UNCHANGED)
             if arr is None:
-                raise SystemExit(f"Impossibile leggere {path}")
+                raise SystemExit(f"Cannot read {path}")
             if arr.ndim == 3 and arr.shape[2] >= 3:
                 arr = arr[..., [2, 1, 0] + list(range(3, arr.shape[2]))]
     orig, meta["src_gray"] = _normalize(arr)
@@ -205,12 +205,12 @@ def load_image(path, page=0):
 
 
 def load_rgb(path, page=0):
-    """Scorciatoia: solo l'array RGB uint8 (per uso in notebook)."""
+    """Shortcut: only the uint8 RGB array (for notebook use)."""
     return load_image(path, page)[0]
 
 
 def calibration_from_meta(meta):
-    """um/px ricavato dalla risoluzione del file, se presente e plausibile."""
+    """um/px derived from the file resolution, if present and plausible."""
     if meta.get("resolution") and meta.get("res_unit") in (2, 3):
         xres = meta["resolution"][0]
         if xres > 0:
@@ -221,7 +221,7 @@ def calibration_from_meta(meta):
 
 
 def make_overlay(meta, rgb8, keep, color=(0, 1, 1)):
-    """Overlay con i contorni, nello STESSO dtype dell'input (8/16 bit)."""
+    """Overlay with the contours, in the SAME dtype as the input (8/16 bit)."""
     orig = meta["orig"]
     if orig.dtype in (np.uint8, np.uint16):
         ov, top = orig.copy(), (255 if orig.dtype == np.uint8 else 65535)
@@ -235,11 +235,11 @@ def make_overlay(meta, rgb8, keep, color=(0, 1, 1)):
 
 def make_mask(meta, keep, mode="same", invert=False):
     """
-    Maschera con particelle = valore massimo, sfondo = 0 (o il contrario con
-    invert). Stesso dtype dell'input (0/255 oppure 0/65535).
-      mode='same'   : stesso numero di canali dell'input (RGB -> 3 canali,
-                      grigi -> 1 canale), cosi' il file e' "uguale" all'immagine
-      mode='binary' : un solo canale (file piu' piccolo)
+    Mask with particles = maximum value, background = 0 (or the opposite with
+    invert). Same dtype as the input (0/255 or 0/65535).
+      mode='same'   : same number of channels as the input (RGB -> 3 channels,
+                      grayscale -> 1 channel), so the file is "equal" to the image
+      mode='binary' : a single channel (smaller file)
     """
     top = 65535 if meta["orig"].dtype == np.uint16 else 255
     dt = np.uint16 if top == 65535 else np.uint8
@@ -250,43 +250,43 @@ def make_mask(meta, keep, mode="same", invert=False):
 
 
 def describe_file(path):
-    """Legge SOLO l'intestazione del file (senza caricare i pixel)."""
+    """Reads ONLY the file header (without loading the pixels)."""
     low = os.path.splitext(path)[1].lower()
-    d = dict(file=os.path.basename(path), formato=low.lstrip(".").upper())
+    d = dict(file=os.path.basename(path), format=low.lstrip(".").upper())
     if low in (".tif", ".tiff"):
         import tifffile
         with tifffile.TiffFile(path) as tf:
             pg = tf.pages[0]
             sh = pg.shape
-            d.update(larghezza=sh[1], altezza=sh[0],
-                     canali=sh[2] if len(sh) > 2 else 1, dtype=str(pg.dtype))
+            d.update(width=sh[1], height=sh[0],
+                     channels=sh[2] if len(sh) > 2 else 1, dtype=str(pg.dtype))
             xr, ru = pg.tags.get("XResolution"), pg.tags.get("ResolutionUnit")
-            d["risoluzione"] = (xr.value[0] / xr.value[1] if isinstance(xr.value, tuple)
-                                else float(xr.value)) if xr is not None else None
-            # tag assente = pollice (2), come da specifica TIFF
-            d["unita"] = int(ru.value) if ru is not None else (2 if xr is not None else None)
+            d["resolution"] = (xr.value[0] / xr.value[1] if isinstance(xr.value, tuple)
+                               else float(xr.value)) if xr is not None else None
+            # missing tag = inch (2), as per the TIFF specification
+            d["unit"] = int(ru.value) if ru is not None else (2 if xr is not None else None)
             d["icc"] = pg.tags.get("InterColorProfile") is not None
     else:
         from PIL import Image
         Image.MAX_IMAGE_PIXELS = None
         with Image.open(path) as im:
-            d.update(larghezza=im.size[0], altezza=im.size[1],
-                     canali={"L": 1, "I;16": 1, "RGB": 3, "RGBA": 4}.get(im.mode, 3),
+            d.update(width=im.size[0], height=im.size[1],
+                     channels={"L": 1, "I;16": 1, "RGB": 3, "RGBA": 4}.get(im.mode, 3),
                      dtype="uint16" if im.mode.startswith("I;16") else "uint8")
-            d["risoluzione"] = im.info.get("dpi", (None,))[0]
-            d["unita"] = "dpi" if im.info.get("dpi") else None
+            d["resolution"] = im.info.get("dpi", (None,))[0]
+            d["unit"] = "dpi" if im.info.get("dpi") else None
             d["icc"] = bool(im.info.get("icc_profile"))
     return d
 
 
 def compare_table(src, out):
-    """Confronto input/maschera come lista di (parametro, input, maschera, uguale)."""
+    """Input/mask comparison as a list of (parameter, input, mask, equal)."""
     a, b = describe_file(src), describe_file(out)
     table = []
-    for key, label in (("formato", "formato"), ("larghezza", "larghezza px"),
-                       ("altezza", "altezza px"), ("canali", "canali"),
-                       ("dtype", "profondita'"), ("risoluzione", "risoluzione"),
-                       ("unita", "unita' risol."), ("icc", "profilo ICC")):
+    for key, label in (("format", "format"), ("width", "width px"),
+                       ("height", "height px"), ("channels", "channels"),
+                       ("dtype", "bit depth"), ("resolution", "resolution"),
+                       ("unit", "resolution unit"), ("icc", "ICC profile")):
         va, vb = a.get(key), b.get(key)
         same = (va == vb) or (isinstance(va, float) and isinstance(vb, float)
                               and abs(va - vb) < 1e-3 * max(abs(va), 1))
@@ -295,28 +295,28 @@ def compare_table(src, out):
 
 
 def compare_files(src, out):
-    """Confronto input/maschera; restituisce (righe di testo, tutto_ok)."""
+    """Input/mask comparison; returns (text rows, all_ok)."""
     table = compare_table(src, out)
-    rows = [f"  {l:<15} {str(va):<10} {str(vb):<10} {'OK' if same else 'DIVERSO'}"
+    rows = [f"  {l:<16} {str(va):<10} {str(vb):<10} {'OK' if same else 'DIFFERENT'}"
             for l, va, vb, same in table]
     return rows, all(t[3] for t in table)
 
 
 def save_like_input(stem, arr, meta):
     """
-    Salva `arr` con lo stesso formato del file di input (stessa estensione) e,
-    dove il formato lo permette, gli stessi metadati:
-      TIFF : risoluzione + unita', profilo ICC, compressione (si' / no), BigTIFF
-             automatico per file molto grandi
-      JPEG : DPI, profilo ICC, EXIF, qualita' 100 senza sottocampionamento
-      PNG  : DPI, profilo ICC
-    Le dimensioni in pixel sono sempre uguali all'input.
-    Restituisce il percorso scritto.
+    Saves `arr` with the same format as the input file (same extension) and,
+    where the format allows it, the same metadata:
+      TIFF : resolution + unit, ICC profile, compression (yes / no), automatic
+             BigTIFF for very large files
+      JPEG : DPI, ICC profile, EXIF, quality 100 without chroma subsampling
+      PNG  : DPI, ICC profile
+    The pixel dimensions are always equal to the input.
+    Returns the path written.
     """
     ext = meta["ext"]
     low = ext.lower()
     meta = dict(meta)
-    if arr.ndim == 2:                          # il profilo RGB non vale per i grigi
+    if arr.ndim == 2:                          # an RGB profile does not apply to grayscale
         meta["icc"] = None
     if low in (".tif", ".tiff"):
         import tifffile
@@ -341,7 +341,7 @@ def save_like_input(stem, arr, meta):
         if meta["exif"]:
             kw["exif"] = meta["exif"]
         Image.fromarray(arr).save(path, "JPEG", **kw)
-    else:                                      # PNG e altri -> PNG
+    else:                                      # PNG and others -> PNG
         path = stem + ".png"
         if arr.dtype == np.uint16 and arr.ndim == 3:
             cv2.imwrite(path, cv2.cvtColor(arr, cv2.COLOR_RGB2BGR))
@@ -358,11 +358,10 @@ def save_like_input(stem, arr, meta):
 
 def find_seams(gray, n, axis, window_frac=0.15):
     """
-    Cerca le (n-1) giunzioni tra tessere lungo `axis` (0 = righe, 1 = colonne).
-    Parte dalla divisione in parti uguali e cerca, entro +-window_frac della
-    DIMENSIONE DELLA TESSERA, il massimo del gradiente medio perpendicolare
-    alla giunzione.
-    Restituisce le posizioni (px) delle giunzioni.
+    Looks for the (n-1) seams between tiles along `axis` (0 = rows, 1 = columns).
+    Starts from the equal division and searches, within +-window_frac of the
+    TILE SIZE, for the maximum of the mean gradient perpendicular to the seam.
+    Returns the seam positions (px).
     """
     if n <= 1:
         return []
@@ -384,9 +383,9 @@ def tile_bounds(size, seams):
 
 def poly_background(ch, order=3, scale=4, clip=2.5, iters=6):
     """
-    Sfondo = superficie polinomiale 2D di ordine `order`, adattata in modo
-    robusto (clipping iterativo) cosi' che particelle chiare e scure non
-    influenzino il fit. Segue la vignettatura della singola tessera.
+    Background = 2D polynomial surface of order `order`, fitted robustly
+    (iterative clipping) so that bright and dark particles do not influence
+    the fit. It follows the vignetting of the single tile.
     """
     h, w = ch.shape
     small = cv2.resize(ch.astype(np.float32), (max(8, w // scale), max(8, h // scale)),
@@ -419,7 +418,7 @@ def poly_background(ch, order=3, scale=4, clip=2.5, iters=6):
 
 
 def median_background(channel, window_px=400, scale=4, smooth=10):
-    """Sfondo alternativo: mediana su immagine ridotta (finestra in px originali)."""
+    """Alternative background: median on a downscaled image (window in original px)."""
     h, w = channel.shape
     small = cv2.resize(channel.astype(np.float32), (max(8, w // scale), max(8, h // scale)),
                        interpolation=cv2.INTER_AREA)
@@ -433,7 +432,7 @@ def median_background(channel, window_px=400, scale=4, smooth=10):
 
 
 def tile_zmap(tile_rgb, mode, background, sigma, bg_method, bg_order, bg_window):
-    """Mappa di contrasto della singola tessera, in unita' di sigma (z-score)."""
+    """Contrast map of a single tile, in sigma units (z-score)."""
     bgf = (lambda c: poly_background(c, bg_order)) if bg_method == "poly" \
         else (lambda c: median_background(c, bg_window))
     if mode == "deltaE":
@@ -455,19 +454,18 @@ def tile_zmap(tile_rgb, mode, background, sigma, bg_method, bg_order, bg_window)
 
 def remove_seam_lines(mask, seams_y, seams_x, band=20, min_len=100, thick=25):
     """
-    Elimina dalla maschera le linee sottili lungo le giunzioni, create dal
-    disallineamento tra tessere (tipicamente larghe 5-20 px e lunghe centinaia
-    di px). Una linea e' un tratto lungo almeno `min_len` px, entro `band` px da
-    una giunzione, che NON appartiene a una struttura piu' larga di `thick` px:
-    le particelle vere e le parti di particella a cavallo della giunzione
-    restano intatte.
+    Removes from the mask the thin lines along the seams, created by the
+    misalignment between tiles (typically 5-20 px wide and hundreds of px
+    long). A line is a stretch at least `min_len` px long, within `band` px
+    of a seam, that does NOT belong to a structure wider than `thick` px:
+    real particles and the parts of a particle straddling a seam stay intact.
     """
     m = mask.astype(np.uint8)
     H, W = m.shape
     removed = 0
 
     def strip_clean(strip):
-        # strip: (lunghezza, larghezza); linee = parti lunghe lungo l'asse 0
+        # strip: (length, width); lines = long parts along axis 0
         along = cv2.morphologyEx(strip, cv2.MORPH_OPEN,
                                  cv2.getStructuringElement(cv2.MORPH_RECT, (1, min_len)))
         wide = cv2.morphologyEx(strip, cv2.MORPH_OPEN,
@@ -483,7 +481,7 @@ def remove_seam_lines(mask, seams_y, seams_x, band=20, min_len=100, thick=25):
         removed += int(line.sum()); strip[line > 0] = 0
     for y in seams_y:
         y0, y1 = max(0, y - band - thick), min(H, y + band + thick + 1)
-        strip = np.ascontiguousarray(m[y0:y1, :].T)      # trasposto
+        strip = np.ascontiguousarray(m[y0:y1, :].T)      # transposed
         line = strip_clean(strip)
         line = cv2.dilate(line, np.ones((1, 3), np.uint8)) & strip
         removed += int(line.sum()); strip[line > 0] = 0
@@ -498,14 +496,14 @@ def detect(rgb, k_low=4.0, k_high=6.0, sigma=1.0, mode="deltaE",
            seam_margin=0, drop_seam_lines=True, seam_line_width=25,
            progress=None):
     """
-    tiles = (righe, colonne) del mosaico. Se auto_seams, le giunzioni vengono
-    cercate automaticamente; seams_y / seams_x (liste di px) le fissano a mano.
-    Restituisce (labels, zmap, info). La mappa z e' in unita' di sigma per tessera.
+    tiles = (rows, columns) of the mosaic. If auto_seams, the seams are searched
+    automatically; seams_y / seams_x (lists of px) set them by hand.
+    Returns (labels, zmap, info). The z map is in sigma units per tile.
     """
     P = progress or Progress(enabled=False)
     H, W = rgb.shape[:2]
     nr, nc = tiles
-    P.start("Ricerca giunzioni")
+    P.start("Finding seams")
     gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
     if seams_y is None:
         seams_y = find_seams(gray, nr, 0) if auto_seams else \
@@ -517,7 +515,7 @@ def detect(rgb, k_low=4.0, k_high=6.0, sigma=1.0, mode="deltaE",
 
     z = np.zeros((H, W), np.float32)
     stats = []
-    P.start("Elaborazione tessere")
+    P.start("Processing tiles")
     ntot = (len(ys) - 1) * (len(xs) - 1)
     for i in range(len(ys) - 1):
         for j in range(len(xs) - 1):
@@ -526,21 +524,21 @@ def detect(rgb, k_low=4.0, k_high=6.0, sigma=1.0, mode="deltaE",
                                      bg_method, bg_order, bg_window)
             z[sl] = zt
             stats.append(dict(tile=(i, j), median=float(med), sigma=float(sig)))
-            P.update(len(stats) / ntot, f"tessera {len(stats)}/{ntot}")
+            P.update(len(stats) / ntot, f"tile {len(stats)}/{ntot}")
 
-    if seam_margin:  # azzera contrasto nella fascia attorno alle giunzioni
+    if seam_margin:  # zero the contrast in the band around the seams
         for y in seams_y:
             z[max(0, y - seam_margin):y + seam_margin] = 0
         for x in seams_x:
             z[:, max(0, x - seam_margin):x + seam_margin] = 0
 
-    P.start("Soglia")
+    P.start("Threshold")
     mask = apply_hysteresis_threshold(z, k_low, k_high)
     removed = 0
     if drop_seam_lines and (seams_x or seams_y):
         mask, removed = remove_seam_lines(mask, seams_y, seams_x,
                                           thick=seam_line_width)
-    P.start("Morfologia")
+    P.start("Morphology")
     if open_px:
         mask = morphology.opening(mask, morphology.disk(open_px))
     if close_px:
@@ -548,15 +546,15 @@ def detect(rgb, k_low=4.0, k_high=6.0, sigma=1.0, mode="deltaE",
     if fill:
         mask = ndi.binary_fill_holes(mask)
 
-    P.start("Etichettatura")
-    if separate:  # watershed per particelle a contatto
+    P.start("Labeling")
+    if separate:  # watershed for touching particles
         dist = ndi.distance_transform_edt(mask)
         peaks = measure.label(morphology.h_maxima(dist, 1.0))
         labels = segmentation.watershed(-dist, peaks, mask=mask)
     else:
         labels = measure.label(mask)
 
-    if edge:  # elimina oggetti che toccano il bordo dell'IMMAGINE intera
+    if edge:  # remove objects touching the border of the WHOLE image
         border = np.zeros_like(labels, bool)
         border[:edge, :] = border[-edge:, :] = True
         border[:, :edge] = border[:, -edge:] = True
@@ -576,7 +574,7 @@ def measure_particles(labels, cm, rgb, um_per_px=None, progress=None):
     n = len(props)
     for k, p in enumerate(props):
         if progress is not None and k % 50 == 0:
-            progress.update(k / max(n, 1), f"{k}/{n} oggetti")
+            progress.update(k / max(n, 1), f"{k}/{n} objects")
         per = p.perimeter if p.perimeter > 0 else 1
         r = dict(
             id=p.label,
@@ -590,7 +588,7 @@ def measure_particles(labels, cm, rgb, um_per_px=None, progress=None):
             contrast_mean=round(p.intensity_mean, 2),
             contrast_peak=round(p.intensity_max, 2),
         )
-        rr, gg, bb = rgb[p.slice][p.image].mean(0)   # solo dentro il bbox
+        rr, gg, bb = rgb[p.slice][p.image].mean(0)   # only inside the bbox
         r.update(R=round(rr), G=round(gg), B=round(bb))
         if um_per_px:
             r["x_um"] = round(r["x_px"] * um_per_px, 2)
@@ -625,7 +623,7 @@ DEFAULTS = dict(
     mode="deltaE", background="dark", k_low=4.0, k_high=6.0, sigma=1.0,
     open_px=1, close_px=1, fill=True, separate=False, edge=20,
     bg_method="poly", bg_order=3, bg_window=400,
-    um_per_px=None,                    # None | "auto" | numero
+    um_per_px=None,                    # None | "auto" | number
     min_area_px=4, min_area_um2=None, max_area_um2=None, min_diam_um=None,
     max_diam_um=None, min_circ=None, min_solidity=None, min_contrast=None,
     mask_mode="same", mask_invert=False)
@@ -633,14 +631,14 @@ DEFAULTS = dict(
 
 def analyze(path, params=None, progress=None):
     """
-    Esegue tutta l'analisi (carica, rileva, misura, filtra) SENZA scrivere file.
-    Usata sia dalla riga di comando sia dall'app Streamlit.
-    Restituisce un dict con rgb, meta, labels, cm, info, rows, keep, um_per_px.
+    Runs the whole analysis (load, detect, measure, filter) WITHOUT writing files.
+    Used by both the command line and the Streamlit app.
+    Returns a dict with rgb, meta, labels, cm, info, rows, keep, um_per_px.
     """
     p = dict(DEFAULTS)
     p.update(params or {})
     P = progress or Progress(enabled=False)
-    P.start("Caricamento immagine")
+    P.start("Loading image")
     rgb, meta = load_image(path, p["page"])
     P.update(1.0, f"{rgb.shape[1]}x{rgb.shape[0]} px")
 
@@ -649,8 +647,8 @@ def analyze(path, params=None, progress=None):
         if str(p["um_per_px"]).lower() == "auto":
             um = calibration_from_meta(meta)
             if um is None:
-                raise SystemExit("--um-per-px auto: il file non contiene una "
-                                 "risoluzione utilizzabile, indica un numero")
+                raise SystemExit("--um-per-px auto: the file does not contain a usable "
+                                 "resolution, please provide a number")
         else:
             um = float(p["um_per_px"])
 
@@ -662,7 +660,7 @@ def analyze(path, params=None, progress=None):
         bg_order=p["bg_order"], bg_window=p["bg_window"],
         seam_margin=p["seam_margin"], drop_seam_lines=p["drop_seam_lines"],
         seam_line_width=p["seam_line_width"], progress=P)
-    P.start("Misure particelle")
+    P.start("Measuring particles")
     rows = measure_particles(labels, cm, rgb, um, progress=P)
     rows = prefilter(rows, p["min_area_um2"], p["max_area_um2"], p["min_diam_um"],
                      p["max_diam_um"], p["min_circ"], p["min_solidity"],
@@ -673,43 +671,43 @@ def analyze(path, params=None, progress=None):
                 cm=cm, info=info, rows=rows, keep=lut[labels], P=P)
 
 
-def save_outputs(res, outdir, source_path, argomenti=None, progress=None):
+def save_outputs(res, outdir, source_path, arguments=None, progress=None):
     """
-    Scrive CSV, maschera e overlay (stesso formato/dimensioni/metadati
-    dell'input), contrasto_sigma.png e parametri.json in `outdir`.
-    Restituisce dict(saved=[percorsi], compare=(righe, tutto_ok)).
+    Writes particles.csv, mask and overlay (same format/size/metadata as the
+    input), contrast_sigma.png and parameters.json into `outdir`.
+    Returns dict(saved=[paths], compare=(rows, all_ok)).
     """
     import json
     P = progress or res["P"]
-    P.start("Salvataggio")
+    P.start("Saving")
     os.makedirs(outdir, exist_ok=True)
     meta, rows, keep, rgb = res["meta"], res["rows"], res["keep"], res["rgb"]
     p, info, cm = res["params"], res["info"], res["cm"]
 
     if rows:
-        with open(os.path.join(outdir, "particelle.csv"), "w", newline="") as f:
+        with open(os.path.join(outdir, "particles.csv"), "w", newline="") as f:
             w = csv.DictWriter(f, fieldnames=rows[0].keys())
             w.writeheader(); w.writerows(rows)
 
     mask_arr = make_mask(meta, keep, p["mask_mode"], p["mask_invert"])
-    saved = [save_like_input(os.path.join(outdir, "maschera"), mask_arr, meta),
+    saved = [save_like_input(os.path.join(outdir, "mask"), mask_arr, meta),
              save_like_input(os.path.join(outdir, "overlay"),
                              make_overlay(meta, rgb, keep), meta)]
     del mask_arr
     if meta["ext"].lower() in (".jpg", ".jpeg"):
-        # il JPEG e' con perdita: salva anche la maschera esatta senza perdita
-        lp = os.path.join(outdir, "maschera_lossless.png")
+        # JPEG is lossy: also save the exact lossless mask
+        lp = os.path.join(outdir, "mask_lossless.png")
         cv2.imwrite(lp, keep.astype(np.uint8) * 255)
         saved.append(lp)
     zvis = np.clip((cm + 2) / 14, 0, 1)   # -2..12 sigma -> 0..255
-    cv2.imwrite(os.path.join(outdir, "contrasto_sigma.png"),
+    cv2.imwrite(os.path.join(outdir, "contrast_sigma.png"),
                 (zvis * 255).astype(np.uint8))
 
     rec = {k: v for k, v in meta.items() if k not in ("orig", "icc", "exif")}
-    rec.update(icc_presente=meta["icc"] is not None, um_per_px=res["um_per_px"],
-               giunzioni_x=info["seams_x"], giunzioni_y=info["seams_y"],
-               particelle=len(rows), parametri=p, argomenti=argomenti)
-    with open(os.path.join(outdir, "parametri.json"), "w") as f:
+    rec.update(icc_present=meta["icc"] is not None, um_per_px=res["um_per_px"],
+               seams_x=info["seams_x"], seams_y=info["seams_y"],
+               particles=len(rows), parameters=p, arguments=arguments)
+    with open(os.path.join(outdir, "parameters.json"), "w") as f:
         json.dump(rec, f, indent=2, default=str)
     return dict(saved=saved, compare=compare_files(source_path, saved[0]))
 
@@ -718,31 +716,31 @@ def print_summary(res, out, outdir):
     meta, info, rows = res["meta"], res["info"], res["rows"]
     nr, nc = res["params"]["tiles"]
     print(f"input: {meta['ext']}  {meta['width']}x{meta['height']} px  "
-          f"{meta['src_dtype']}" + ("  (grigi)" if meta["src_gray"] else ""))
+          f"{meta['src_dtype']}" + ("  (grayscale)" if meta["src_gray"] else ""))
     if meta["resolution"] or meta["dpi"]:
         guess = calibration_from_meta(meta)
-        print(f"risoluzione nel file: {meta['resolution'] or meta['dpi']}"
-              + (f"  ->  {guess:.4g} um/px (usa --um-per-px auto)" if guess else ""))
+        print(f"resolution in file: {meta['resolution'] or meta['dpi']}"
+              + (f"  ->  {guess:.4g} um/px (use --um-per-px auto)" if guess else ""))
     if nr * nc > 1:
-        print(f"giunzioni verticali (x): {info['seams_x']}   "
-              f"orizzontali (y): {info['seams_y']}")
+        print(f"vertical seams (x): {info['seams_x']}   "
+              f"horizontal (y): {info['seams_y']}")
         for t in info["tiles"]:
-            print(f"  tessera {t['tile']}: sfondo mediano={t['median']:.2f} "
+            print(f"  tile {t['tile']}: median background={t['median']:.2f} "
                   f"sigma={t['sigma']:.2f}")
-        print(f"pixel di linee di giunzione rimossi: {info['seam_line_px']}")
-    print(f"soglie in sigma: {info['thr_low']:.1f} / {info['thr_high']:.1f}")
-    print(f"particelle rilevate: {len(rows)}")
+        print(f"seam-line pixels removed: {info['seam_line_px']}")
+    print(f"thresholds in sigma: {info['thr_low']:.1f} / {info['thr_high']:.1f}")
+    print(f"particles detected: {len(rows)}")
     if rows:
         A = np.array([r["area_px"] for r in rows])
         print("area px  P10/P50/P90:", np.percentile(A, [10, 50, 90]).round(1))
-    print("file salvati (stesso formato dell'input):")
+    print("files saved (same format as the input):")
     for sp in out["saved"]:
         print("  ", sp)
-    print(f"verifica maschera rispetto all'input   {'input':<10} {'maschera':<10}")
+    print(f"mask check against the input           {'input':<10} {'mask':<10}")
     rows_cmp, all_ok = out["compare"]
     print("\n".join(rows_cmp))
-    print("  -> maschera UGUALE all'input" if all_ok else
-          "  -> ATTENZIONE: ci sono differenze (vedi sopra)")
+    print("  -> mask is EQUAL to the input" if all_ok else
+          "  -> WARNING: there are differences (see above)")
     print(f"output in: {outdir}/")
 
 
@@ -752,50 +750,50 @@ def main():
     a.add_argument("image")
     a.add_argument("--out", default="out")
     a.add_argument("--page", type=int, default=0,
-                   help="pagina del TIFF multipagina (default 0)")
+                   help="page of a multipage TIFF (default 0)")
     a.add_argument("--um-per-px", default=None,
-                   help="calibrazione in um/px (numero) oppure 'auto' per leggerla "
-                        "dai metadati del file; abilita filtri e colonne in um")
+                   help="calibration in um/px (number) or 'auto' to read it from the "
+                        "file metadata; enables the filters and columns in um")
     a.add_argument("--tiles", default="1x1",
-                   help="mosaico: righe x colonne, es. 3x3 (default 1x1 = immagine singola)")
+                   help="mosaic: rows x columns, e.g. 3x3 (default 1x1 = single image)")
     a.add_argument("--seams-x", default=None,
-                   help="giunzioni verticali in px, es. 1223,2419 (default: auto)")
+                   help="vertical seams in px, e.g. 1223,2419 (default: auto)")
     a.add_argument("--seams-y", default=None,
-                   help="giunzioni orizzontali in px, es. 926,1823 (default: auto)")
+                   help="horizontal seams in px, e.g. 926,1823 (default: auto)")
     a.add_argument("--equal-tiles", action="store_true",
-                   help="non cercare le giunzioni: dividi in parti uguali")
+                   help="do not search for the seams: divide into equal parts")
     a.add_argument("--seam-margin", type=int, default=0,
-                   help="azzera il contrasto entro N px dalle giunzioni")
+                   help="zero the contrast within N px of the seams")
     a.add_argument("--seam-line-width", type=int, default=25,
-                   help="larghezza massima (px) delle linee di giunzione da rimuovere")
+                   help="maximum width (px) of the seam lines to remove")
     a.add_argument("--keep-seam-lines", action="store_true",
-                   help="non rimuovere le linee sottili lungo le giunzioni")
+                   help="do not remove the thin lines along the seams")
     a.add_argument("--bg-method", choices=["poly", "median"], default="poly",
-                   help="stima sfondo per tessera: polinomio robusto o mediana")
+                   help="per-tile background estimate: robust polynomial or median")
     a.add_argument("--bg-order", type=int, default=3,
-                   help="ordine del polinomio (2-4); piu' alto segue meglio la vignettatura")
+                   help="polynomial order (2-4); higher follows the vignetting better")
     a.add_argument("--bg-window", type=int, default=400,
-                   help="finestra (px) per --bg-method median")
+                   help="window (px) for --bg-method median")
     a.add_argument("--mode", choices=["deltaE", "max_rgb"], default="deltaE")
     a.add_argument("--background", choices=["dark", "light"], default="dark",
-                   help="solo per mode=max_rgb (dark = particelle piu' chiare)")
+                   help="only for mode=max_rgb (dark = particles brighter than the background)")
     a.add_argument("--k-low", type=float, default=4.0,
-                   help="soglia bassa in sigma sopra lo sfondo (estensione contorni)")
+                   help="low threshold in sigma above the background (extent of the contours)")
     a.add_argument("--k-high", type=float, default=6.0,
-                   help="soglia alta (picco minimo per accettare un oggetto)")
-    a.add_argument("--sigma", type=float, default=1.0, help="smoothing gaussiano")
+                   help="high threshold (minimum peak to accept an object)")
+    a.add_argument("--sigma", type=float, default=1.0, help="Gaussian smoothing")
     a.add_argument("--open", type=int, default=1, dest="open_px")
     a.add_argument("--close", type=int, default=1, dest="close_px")
     a.add_argument("--no-fill", action="store_true")
     a.add_argument("--separate", action="store_true", help="watershed")
-    a.add_argument("--edge", type=int, default=20, help="fascia di bordo (px)")
+    a.add_argument("--edge", type=int, default=20, help="border band (px)")
     a.add_argument("--mask-mode", choices=["same", "binary"], default="same",
-                   help="same = maschera con gli stessi canali dell'input (default); "
-                        "binary = un solo canale")
+                   help="same = mask with the same channels as the input (default); "
+                        "binary = a single channel")
     a.add_argument("--mask-invert", action="store_true",
-                   help="particelle nere su sfondo bianco (default: bianche su nero)")
+                   help="black particles on white background (default: white on black)")
     a.add_argument("--no-progress", action="store_true",
-                   help="disattiva la barra di avanzamento")
+                   help="disable the progress bar")
     a.add_argument("--min-area-px", type=int, default=4)
     a.add_argument("--min-area-um2", type=float)
     a.add_argument("--max-area-um2", type=float)
@@ -804,7 +802,7 @@ def main():
     a.add_argument("--min-circ", type=float)
     a.add_argument("--min-solidity", type=float)
     a.add_argument("--min-contrast", type=float,
-                   help="picco minimo di contrasto in sigma")
+                   help="minimum peak contrast in sigma")
     args = a.parse_args()
 
     P = Progress(enabled=not args.no_progress)
@@ -826,7 +824,7 @@ def main():
         min_solidity=args.min_solidity, min_contrast=args.min_contrast,
         mask_mode=args.mask_mode, mask_invert=args.mask_invert)
     res = analyze(args.image, params, P)
-    out = save_outputs(res, args.out, args.image, argomenti=vars(args), progress=P)
+    out = save_outputs(res, args.out, args.image, arguments=vars(args), progress=P)
     P.close()
     print_summary(res, out, args.out)
 

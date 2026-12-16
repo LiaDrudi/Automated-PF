@@ -2,7 +2,10 @@ streamlit>=1.30
 numpy
 scipy
 scikit-image
-opencv-python
+<<<<<<< HEAD
+
+opencv-python-headless
+>>>>>>> a3299b2a95616ce10254f35d3d532b5176d241d8
 tifffile
 pillow
 pandas
